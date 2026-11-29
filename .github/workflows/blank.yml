@@ -1,0 +1,633 @@
+name: Build AntennaGuard APK (2020+ Devices Compatible)
+​on:
+push:
+branches: [ "main", "master" ]
+workflow_dispatch:
+​jobs:
+build-apk:
+runs-on: ubuntu-latest
+​steps:
+- name: 1. Generate Complete Android Project Structure
+run: |
+mkdir -p app/src/main/java/com/example/antennaguard
+mkdir -p app/src/main/res/values
+​# ایجاد settings.gradle.kts
+cat << 'EOF' > settings.gradle.kts
+pluginManagement {
+repositories {
+google()
+mavenCentral()
+gradlePluginPortal()
+}
+}
+dependencyResolutionManagement {
+repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+repositories {
+google()
+mavenCentral()
+}
+}
+rootProject.name = "AntennaGuard"
+include(":app")
+EOF
+​# ایجاد build.gradle.kts
+cat << 'EOF' > build.gradle.kts
+plugins {
+id("com.android.application") version "8.5.2" apply false
+id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+}
+EOF
+​# ایجاد gradle.properties
+cat << 'EOF' > gradle.properties
+org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+android.useAndroidX=true
+kotlin.code.style=official
+android.nonTransitiveRClass=true
+EOF
+​# ایجاد app/build.gradle.kts سازگار با گوشی‌های ۲۰۲۰ به بعد (Android 8 تا Android 15+)
+cat << 'EOF' > app/build.gradle.kts
+plugins {
+id("com.android.application")
+id("org.jetbrains.kotlin.android")
+}
+​android {
+namespace = "com.example.antennaguard"
+compileSdk = 35
+​defaultConfig {
+applicationId = "com.example.antennaguard"
+minSdk = 26
+targetSdk = 35
+versionCode = 2
+versionName = "2.0"
+}
+​buildTypes {
+release {
+isMinifyEnabled = false
+proguardFiles(
+getDefaultProguardFile("proguard-android-optimize.txt"),
+"proguard-rules.pro"
+)
+}
+}
+compileOptions {
+sourceCompatibility = JavaVersion.VERSION_17
+targetCompatibility = JavaVersion.VERSION_17
+}
+kotlinOptions {
+jvmTarget = "17"
+}
+}
+​dependencies {
+implementation("androidx.core:core-ktx:1.13.1")
+implementation("androidx.appcompat:appcompat:1.7.0")
+implementation("com.google.android.material:material:1.12.0")
+}
+EOF
+​# ایجاد AndroidManifest.xml سازگار با اندروید ۱۴ و ۱۵
+cat << 'EOF' > app/src/main/AndroidManifest.xml
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+​<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+<uses-permission android:name="android.permission.READ_PHONE_STATE" />
+<uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+<uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+<uses-permission android:name="android.permission.WAKE_LOCK" />
+<uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+<uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+<uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
+​<application
+android:allowBackup="true"
+android:label="Antenna Guard"
+android:supportsRtl="true"
+android:theme="@style/Theme.MaterialComponents.DayNight.NoActionBar">
+​<activity
+android:name=".MainActivity"
+android:exported="true"
+android:launchMode="singleTask">
+<intent-filter>
+<action android:name="android.intent.action.MAIN" />
+<category android:name="android.intent.category.LAUNCHER" />
+</intent-filter>
+</activity>
+​<service
+android:name=".AntennaMonitorService"
+android:enabled="true"
+android:exported="false"
+android:foregroundServiceType="specialUse">
+<property
+android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+android:value="Continuous cellular signal monitoring and network recovery" />
+</service>
+</application>
+</manifest>
+EOF
+​# ایجاد MainActivity.kt (بهینه‌سازی شده برای اندروید ۱۰ تا ۱۵ و تمام برندها)
+cat << 'EOF' > app/src/main/java/com/example/antennaguard/MainActivity.kt
+package com.example.antennaguard
+​import android.Manifest
+import android.app.*
+import android.content.*
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.*
+import android.provider.Settings
+import android.telephony.*
+import android.view.Gravity
+import android.widget.*
+import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.widget.SwitchCompat
+import androidx.core.app.ActivityCompat
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import java.io.DataOutputStream
+import java.text.SimpleDateFormat
+import java.util.*
+​class MainActivity : AppCompatActivity() {
+​private lateinit var statusSwitch: SwitchCompat
+private lateinit var statusLabel: TextView
+private lateinit var signalInfoText: TextView
+private lateinit var rootStatusText: TextView
+private lateinit var logTextView: TextView
+private lateinit var exitButton: Button
+​companion object {
+const val ACTION_UPDATE_UI = "com.example.antennaguard.UPDATE_UI"
+const val EXTRA_SIGNAL_INFO = "signal_info"
+const val EXTRA_LOG_MESSAGE = "log_message"
+const val PREFS_NAME = "AntennaGuardPrefs"
+const val KEY_IS_ACTIVE = "is_active"
+}
+​private val uiUpdateReceiver = object : BroadcastReceiver() {
+override fun onReceive(context: Context?, intent: Intent?) {
+intent?.getStringExtra(EXTRA_SIGNAL_INFO)?.let {
+signalInfoText.text = it
+}
+intent?.getStringExtra(EXTRA_LOG_MESSAGE)?.let { msg ->
+appendLog(msg)
+}
+}
+}
+​override fun onCreate(savedInstanceState: Bundle?) {
+super.onCreate(savedInstanceState)
+​setupProgrammaticUI()
+requestRequiredPermissions()
+requestIgnoreBatteryOptimizations()
+checkSystemCapability()
+​val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+val isServiceActive = prefs.getBoolean(KEY_IS_ACTIVE, false)
+statusSwitch.isChecked = isServiceActive
+updateSwitchVisuals(isServiceActive)
+​if (isServiceActive) {
+startMonitorService()
+}
+​statusSwitch.setOnCheckedChangeListener { _, isChecked ->
+prefs.edit().putBoolean(KEY_IS_ACTIVE, isChecked).apply()
+updateSwitchVisuals(isChecked)
+​if (isChecked) {
+startMonitorService()
+appendLog("پایش آنتن فعال شد (بررسی هر ۵ ثانیه)")
+} else {
+stopMonitorService()
+appendLog("پایش آنتن توسط کاربر غیرفعال شد.")
+}
+}
+​exitButton.setOnClickListener {
+prefs.edit().putBoolean(KEY_IS_ACTIVE, false).apply()
+stopMonitorService()
+finishAndRemoveTask()
+android.os.Process.killProcess(android.os.Process.myPid())
+}
+}
+​override fun onResume() {
+super.onResume()
+val filter = IntentFilter(ACTION_UPDATE_UI)
+if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+registerReceiver(uiUpdateReceiver, filter, RECEIVER_NOT_EXPORTED)
+} else {
+registerReceiver(uiUpdateReceiver, filter)
+}
+}
+​override fun onPause() {
+super.onPause()
+try {
+unregisterReceiver(uiUpdateReceiver)
+} catch (e: Exception) {
+e.printStackTrace()
+}
+}
+​private fun setupProgrammaticUI() {
+val rootLayout = LinearLayout(this).apply {
+orientation = LinearLayout.VERTICAL
+setBackgroundColor(Color.parseColor("#0F172A"))
+setPadding(48, 64, 48, 48)
+gravity = Gravity.CENTER_HORIZONTAL
+}
+​val titleText = TextView(this).apply {
+text = "Antenna Guard"
+textSize = 26f
+setTypeface(null, Typeface.BOLD)
+setTextColor(Color.parseColor("#F8FAFC"))
+gravity = Gravity.CENTER
+}
+​val subtitleText = TextView(this).apply {
+text = "پایش هوشمند سیگنال و ثبت‌نام مجدد شبکه (Android 10 - 15+)"
+textSize = 12f
+setTextColor(Color.parseColor("#94A3B8"))
+gravity = Gravity.CENTER
+setPadding(0, 8, 0, 44)
+}
+​val mainCard = LinearLayout(this).apply {
+orientation = LinearLayout.VERTICAL
+setPadding(40, 44, 40, 44)
+background = GradientDrawable().apply {
+setColor(Color.parseColor("#1E293B"))
+cornerRadius = 36f
+setStroke(2, Color.parseColor("#334155"))
+}
+layoutParams = LinearLayout.LayoutParams(
+LinearLayout.LayoutParams.MATCH_PARENT,
+LinearLayout.LayoutParams.WRAP_CONTENT
+).apply {
+bottomMargin = 32
+}
+}
+​statusLabel = TextView(this).apply {
+text = "Antenna check deactivated"
+textSize = 18f
+setTypeface(null, Typeface.BOLD)
+setTextColor(Color.parseColor("#F87171"))
+gravity = Gravity.CENTER
+setPadding(0, 0, 0, 24)
+}
+​statusSwitch = SwitchCompat(this).apply {
+scaleX = 1.4f
+scaleY = 1.4f
+gravity = Gravity.CENTER
+layoutParams = LinearLayout.LayoutParams(
+LinearLayout.LayoutParams.WRAP_CONTENT,
+LinearLayout.LayoutParams.WRAP_CONTENT
+).apply {
+gravity = Gravity.CENTER_HORIZONTAL
+bottomMargin = 28
+}
+}
+​signalInfoText = TextView(this).apply {
+text = "وضعیت سیگنال: در انتظار شروع پایش..."
+textSize = 14f
+setTextColor(Color.parseColor("#E2E8F0"))
+gravity = Gravity.CENTER
+}
+​rootStatusText = TextView(this).apply {
+text = "در حال بررسی سطح دسترسی سیستم..."
+textSize = 12f
+setTextColor(Color.parseColor("#38BDF8"))
+gravity = Gravity.CENTER
+setPadding(0, 16, 0, 0)
+}
+​mainCard.addView(statusLabel)
+mainCard.addView(statusSwitch)
+mainCard.addView(signalInfoText)
+mainCard.addView(rootStatusText)
+​val logTitle = TextView(this).apply {
+text = "گزارش عملکرد زنده (Log):"
+textSize = 13f
+setTextColor(Color.parseColor("#94A3B8"))
+layoutParams = LinearLayout.LayoutParams(
+LinearLayout.LayoutParams.MATCH_PARENT,
+LinearLayout.LayoutParams.WRAP_CONTENT
+).apply {
+bottomMargin = 12
+}
+}
+​val logScrollView = ScrollView(this).apply {
+background = GradientDrawable().apply {
+setColor(Color.parseColor("#020617"))
+cornerRadius = 24f
+setStroke(2, Color.parseColor("#1E293B"))
+}
+setPadding(28, 24, 28, 24)
+layoutParams = LinearLayout.LayoutParams(
+LinearLayout.LayoutParams.MATCH_PARENT,
+0,
+1f
+).apply {
+bottomMargin = 32
+}
+}
+​logTextView = TextView(this).apply {
+text = "سیستم آماده است.\n"
+textSize = 12f
+setTextColor(Color.parseColor("#A7F3D0"))
+typeface = Typeface.MONOSPACE
+}
+logScrollView.addView(logTextView)
+​exitButton = Button(this).apply {
+text = "EXIT (خروج کامل)"
+textSize = 15f
+setTypeface(null, Typeface.BOLD)
+setTextColor(Color.WHITE)
+background = GradientDrawable().apply {
+setColor(Color.parseColor("#DC2626"))
+cornerRadius = 28f
+}
+layoutParams = LinearLayout.LayoutParams(
+LinearLayout.LayoutParams.MATCH_PARENT,
+130
+)
+}
+​rootLayout.addView(titleText)
+rootLayout.addView(subtitleText)
+rootLayout.addView(mainCard)
+rootLayout.addView(logTitle)
+rootLayout.addView(logScrollView)
+rootLayout.addView(exitButton)
+​setContentView(rootLayout)
+}
+​private fun updateSwitchVisuals(isActive: Boolean) {
+if (isActive) {
+statusLabel.text = "Antenna check activated"
+statusLabel.setTextColor(Color.parseColor("#4ADE80"))
+} else {
+statusLabel.text = "Antenna check deactivated"
+statusLabel.setTextColor(Color.parseColor("#F87171"))
+signalInfoText.text = "وضعیت سیگنال: متوقف شده"
+}
+}
+​private fun appendLog(message: String) {
+val time = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+logTextView.append("[$time]$message\n")
+}
+​private fun startMonitorService() {
+val serviceIntent = Intent(this, AntennaMonitorService::class.java)
+ContextCompat.startForegroundService(this, serviceIntent)
+}
+​private fun stopMonitorService() {
+val serviceIntent = Intent(this, AntennaMonitorService::class.java)
+stopService(serviceIntent)
+}
+​private fun requestRequiredPermissions() {
+val permissions = mutableListOf(
+Manifest.permission.READ_PHONE_STATE,
+Manifest.permission.ACCESS_NETWORK_STATE,
+Manifest.permission.ACCESS_FINE_LOCATION
+)
+if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+permissions.add(Manifest.permission.POST_NOTIFICATIONS)
+}
+val missing = permissions.filter {
+ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+}
+if (missing.isNotEmpty()) {
+ActivityCompat.requestPermissions(this, missing.toTypedArray(), 101)
+}
+}
+​private fun requestIgnoreBatteryOptimizations() {
+try {
+val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+if (!powerManager.isIgnoringBatteryOptimizations(packageName)) {
+val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+data = Uri.parse("package:$packageName")
+}
+startActivity(intent)
+}
+} catch (e: Exception) {
+// در برخی رام‌های سفارشی ممکن است این صفحه مسدود باشد
+}
+}
+​private fun checkSystemCapability() {
+val hasRoot = RootHelper.isDeviceRooted()
+val hasSecureSettings = ContextCompat.checkSelfPermission(
+this,
+Manifest.permission.WRITE_SECURE_SETTINGS
+) == PackageManager.PERMISSION_GRANTED
+​rootStatusText.text = when {
+hasRoot -> "دسترسی Root فعال: ریست خودکار رادیو در تمام نسخه‌ها آماده است."
+hasSecureSettings -> "مجوز ADB فعال: تلاش برای تغییر حالت پرواز فعال است."
+else -> "حالت بدون Root: پایش آنتن فعال است (برای ریست خودکار نیاز به Root یا ADB است)."
+}
+}
+}
+​class AntennaMonitorService : Service() {
+​private val handler = Handler(Looper.getMainLooper())
+private var isRunning = false
+private lateinit var telephonyManager: TelephonyManager
+private lateinit var wakeLock: PowerManager.WakeLock
+​companion object {
+const val CHANNEL_ID = "AntennaGuardChannel"
+const val NOTIFICATION_ID = 1001
+const val CHECK_INTERVAL_MS = 5000L
+}
+​private val monitorRunnable = object : Runnable {
+override fun run() {
+if (!isRunning) return
+checkSignalAndReconnectIfNeeded()
+handler.postDelayed(this, CHECK_INTERVAL_MS)
+}
+}
+​override fun onCreate() {
+super.onCreate()
+telephonyManager = getSystemService(Context.TELEPHONY_SERVICE) as TelephonyManager
+​val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AntennaGuard::WakeLock")
+wakeLock.acquire(24 * 60 * 60 * 1000L)
+​createNotificationChannel()
+val notification = buildNotification("در حال پایش مداوم آنتن...")
+​if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+startForeground(
+NOTIFICATION_ID,
+notification,
+ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+)
+} else {
+startForeground(NOTIFICATION_ID, notification)
+}
+}
+​override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+if (!isRunning) {
+isRunning = true
+handler.post(monitorRunnable)
+}
+return START_STICKY
+}
+​override fun onDestroy() {
+isRunning = false
+handler.removeCallbacks(monitorRunnable)
+if (wakeLock.isHeld) {
+wakeLock.release()
+}
+super.onDestroy()
+}
+​override fun onBind(intent: Intent?): IBinder? = null
+​private fun checkSignalAndReconnectIfNeeded() {
+val (isConnected, signalLevel, statusDescription) = getCurrentAntennaStatus()
+​updateNotification(statusDescription)
+sendBroadcastToUI(signalInfo = statusDescription, logMessage = null)
+​if (!isConnected || signalLevel == 0) {
+sendBroadcastToUI(
+signalInfo = "هشدار: آنتن قطع است!",
+logMessage = "قطعی آنتن تشخیص داده شد! ارسال دستور ثبت‌نام مجدد به دکل..."
+)
+triggerNetworkReRegistration()
+}
+}
+​private fun getCurrentAntennaStatus(): Triple<Boolean, Int, String> {
+return try {
+val hasPhonePerm = ActivityCompat.checkSelfPermission(
+this,
+Manifest.permission.READ_PHONE_STATE
+) == PackageManager.PERMISSION_GRANTED
+​val serviceState = if (hasPhonePerm) {
+telephonyManager.serviceState
+} else {
+null
+}
+​val isInService = serviceState?.state == ServiceState.STATE_IN_SERVICE
+val signalLevel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+telephonyManager.signalStrength?.level ?: 0
+} else {
+if (isInService) 2 else 0
+}
+​val operatorName = telephonyManager.networkOperatorName.ifEmpty { "نامشخص" }
+val statusText = if (isInService && signalLevel > 0) {
+"متصل به $operatorName \vert{} قدرت سیگنال: $signalLevel از 4"
+} else {
+"آنتن قطع / خارج از سرویس (سیگنال: 0)"
+}
+​Triple(isInService, signalLevel, statusText)
+} catch (e: Exception) {
+Triple(false, 0, "خطا در خواندن وضعیت مودم: ${e.message}")
+}
+}
+​private fun triggerNetworkReRegistration() {
+Thread {
+try {
+// روش اول: اجرای دستور سیستمی در گوشی‌های Root (سازگار با اندروید ۱۰ تا ۱۵)
+if (RootHelper.isDeviceRooted()) {
+RootHelper.runRootCommands(
+listOf(
+"cmd connectivity airplane-mode enable",
+"settings put global airplane_mode_on 1",
+"am broadcast -a android.intent.action.AIRPLANE_MODE --ez state true",
+"sleep 2",
+"cmd connectivity airplane-mode disable",
+"settings put global airplane_mode_on 0",
+"am broadcast -a android.intent.action.AIRPLANE_MODE --ez state false"
+)
+)
+sendBroadcastToUI(null, "دستور ریست رادیو (Root) اجرا شد. ۵ ثانیه صبر برای بررسی مجدد...")
+return@Thread
+}
+​// روش دوم: استفاده از مجوز WRITE_SECURE_SETTINGS (اعطا شده با ADB)
+if (ContextCompat.checkSelfPermission(
+this,
+Manifest.permission.WRITE_SECURE_SETTINGS
+) == PackageManager.PERMISSION_GRANTED
+) {
+Settings.Global.putInt(contentResolver, Settings.Global.AIRPLANE_MODE_ON, 1)
+try {
+sendBroadcast(Intent(Intent.ACTION_AIRPLANE_MODE_CHANGED).putExtra("state", true))
+} catch (: Exception) {}
+Thread.sleep(2000)
+Settings.Global.putInt(contentResolver, Settings.Global.AIRPLANE_MODE_ON, 0)
+try {
+sendBroadcast(Intent(Intent.ACTION_AIRPLANE_MODE_CHANGED).putExtra("state", false))
+} catch (: Exception) {}
+sendBroadcastToUI(null, "تغییر وضعیت حالت پرواز (ADB) انجام شد.")
+return@Thread
+}
+​sendBroadcastToUI(
+null,
+"عدم دسترسی Root/ADB: اندروید اجازه ارسال دستور ثبت‌نام مجدد به دکل را مسدود کرده است."
+)
+} catch (e: Exception) {
+sendBroadcastToUI(null, "خطا هنگام تلاش برای اتصال مجدد: ${e.message}")
+}
+}.start()
+}
+​private fun sendBroadcastToUI(signalInfo: String?, logMessage: String?) {
+val intent = Intent(MainActivity.ACTION_UPDATE_UI).apply {
+setPackage(packageName)
+signalInfo?.let { putExtra(MainActivity.EXTRA_SIGNAL_INFO, it) }
+logMessage?.let { putExtra(MainActivity.EXTRA_LOG_MESSAGE, it) }
+}
+sendBroadcast(intent)
+}
+​private fun createNotificationChannel() {
+if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+val channel = NotificationChannel(
+CHANNEL_ID,
+"Antenna Monitor Service",
+NotificationManager.IMPORTANCE_LOW
+).apply {
+description = "پایش مداوم وضعیت آنتن در پس‌زمینه"
+}
+val manager = getSystemService(NotificationManager::class.java)
+manager.createNotificationChannel(channel)
+}
+}
+​private fun buildNotification(contentText: String): Notification {
+val openAppIntent = Intent(this, MainActivity::class.java)
+val pendingIntent = PendingIntent.getActivity(
+this, 0, openAppIntent,
+PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+)
+​return NotificationCompat.Builder(this, CHANNEL_ID)
+.setContentTitle("Antenna Guard فعال است")
+.setContentText(contentText)
+.setSmallIcon(android.R.drawable.ic_menu_compass)
+.setContentIntent(pendingIntent)
+.setOngoing(true)
+.build()
+}
+​private fun updateNotification(contentText: String) {
+val manager = getSystemService(NotificationManager::class.java)
+manager.notify(NOTIFICATION_ID, buildNotification(contentText))
+}
+}
+​object RootHelper {
+fun isDeviceRooted(): Boolean {
+return try {
+val process = Runtime.getRuntime().exec(arrayOf("su", "-c", "id"))
+val exitCode = process.waitFor()
+exitCode == 0
+} catch (e: Exception) {
+false
+}
+}
+​fun runRootCommands(commands: List<String>): Boolean {
+return try {
+val process = Runtime.getRuntime().exec("su")
+val os = DataOutputStream(process.outputStream)
+for (cmd in commands) {
+os.writeBytes("$cmd\n")
+}
+os.writeBytes("exit\n")
+os.flush()
+process.waitFor() == 0
+} catch (e: Exception) {
+false
+}
+}
+}
+EOF
+​- name: 2. Set up JDK 17
+uses: actions/setup-java@v4
+with:
+java-version: '17'
+distribution: 'temurin'
+​- name: 3. Setup Gradle
+uses: gradle/actions/setup-gradle@v4
+with:
+gradle-version: '8.7'
+​- name: 4. Build Debug APK
+run: gradle assembleDebug
+​- name: 5. Upload APK Artifact
+uses: actions/upload-artifact@v4
+with:
+name: AntennaGuard-APK
+path: app/build/outputs/apk/debug/app-debug.apk
